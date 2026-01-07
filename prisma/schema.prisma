@@ -1,0 +1,157 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+// Enums
+enum Role {
+  ADMIN
+  TEACHER
+  STUDENT
+}
+
+enum QuestionType {
+  MCQ
+  TEXT
+}
+
+enum ExamStatus {
+  ONGOING
+  SUBMITTED
+  LOCKED
+}
+
+enum LogType {
+  TAB_SWITCH
+  FULLSCREEN_EXIT
+  RESIZE
+  FOCUS_LOST
+}
+
+// 1. Users Table
+model User {
+  id        Int      @id @default(autoincrement())
+  username  String   @unique // เลขประจำตัว
+  password  String   // Hashed password
+  role      Role     @default(STUDENT)
+  fullName  String   @map("full_name")
+  classRoom String?  @map("class_room")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  createdExams Exam[]        @relation("TeacherExams")
+  examSessions ExamSession[]
+
+  @@map("users")
+}
+
+// 2. Exams Table
+model Exam {
+  id              Int       @id @default(autoincrement())
+  teacherId       Int       @map("teacher_id")
+  subjectName     String    @map("subject_name")
+  title           String
+  durationMinutes Int       @map("duration_minutes")
+  startDatetime   DateTime  @map("start_datetime")
+  endDatetime     DateTime  @map("end_datetime")
+  isActive        Boolean   @default(false) @map("is_active")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+  isRandomQuestion Boolean  @default(false) @map("is_random_question")
+  isRandomChoice   Boolean  @default(false) @map("is_random_choice")
+
+  // Relations
+  teacher   User          @relation("TeacherExams", fields: [teacherId], references: [id])
+  questions Question[]
+  sessions  ExamSession[]
+
+  @@map("exams")
+}
+
+// 3. Questions Table
+model Question {
+  id           Int          @id @default(autoincrement())
+  examId       Int          @map("exam_id")
+  questionText String       @map("question_text") @db.Text
+  questionType QuestionType @default(MCQ) @map("question_type")
+  score        Int          @default(1)
+  createdAt    DateTime     @default(now()) @map("created_at")
+
+  // Relations
+  exam           Exam            @relation(fields: [examId], references: [id], onDelete: Cascade)
+  choices        Choice[]
+  studentAnswers StudentAnswer[]
+
+  @@map("questions")
+}
+
+// 4. Choices Table (For MCQ)
+model Choice {
+  id           Int     @id @default(autoincrement())
+  questionId   Int     @map("question_id")
+  choiceText   String  @map("choice_text") @db.Text
+  isCorrect    Boolean @default(false) @map("is_correct")
+
+  // Relations
+  question       Question        @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  studentAnswers StudentAnswer[]
+
+  @@map("choices")
+}
+
+// 5. Exam Sessions Table (Core for Resume & Status)
+model ExamSession {
+  id            Int        @id @default(autoincrement())
+  studentId     Int        @map("student_id")
+  examId        Int        @map("exam_id")
+  startTime     DateTime   @default(now()) @map("start_time")
+  remainingTime Int        @map("remaining_time") // Seconds left (Snapshot)
+  status        ExamStatus @default(ONGOING)
+  socketId      String?    @map("socket_id") // Real-time mapping
+
+  // Relations
+  student       User            @relation(fields: [studentId], references: [id])
+  exam          Exam            @relation(fields: [examId], references: [id])
+  answers       StudentAnswer[]
+  cheatingLogs  CheatingLog[]
+
+  @@unique([studentId, examId]) // One active session per exam per student
+  @@map("exam_sessions")
+}
+
+// 6. Student Answers Table (Auto-save)
+model StudentAnswer {
+  id               Int      @id @default(autoincrement())
+  sessionId        Int      @map("session_id")
+  questionId       Int      @map("question_id")
+  selectedChoiceId Int?     @map("selected_choice_id") // Nullable if text answer
+  textAnswer       String?  @map("text_answer") @db.Text
+  updatedAt        DateTime @default(now()) @updatedAt @map("updated_at")
+
+  // Relations
+  session        ExamSession @relation(fields: [sessionId], references: [id])
+  question       Question    @relation(fields: [questionId], references: [id])
+  selectedChoice Choice?     @relation(fields: [selectedChoiceId], references: [id])
+
+  @@unique([sessionId, questionId]) // One answer per question per session
+  @@map("student_answers")
+}
+
+// 7. Cheating Logs Table
+model CheatingLog {
+  id        Int      @id @default(autoincrement())
+  sessionId Int      @map("session_id")
+  logType   LogType  @map("log_type")
+  details   String?  @db.Text
+  timestamp DateTime @default(now())
+
+  // Relations
+  session ExamSession @relation(fields: [sessionId], references: [id])
+
+  @@map("cheating_logs")
+}
