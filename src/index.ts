@@ -9,9 +9,12 @@ import { authController } from "./controllers/auth.controller"
 import { examController } from "./controllers/exam.controller"
 import { questionController } from "./controllers/question.controller"
 import { takingController } from "./controllers/taking.controller"
+import { userController } from "./controllers/user.controller"
 
 // Import Cron Job
 import { startCronJobs } from "./cron"
+
+
 
 const prisma = new PrismaClient()
 
@@ -21,6 +24,7 @@ const app = new Elysia()
 
   // Register Controllers
   .use(authController)
+  .use(userController)
   .use(examController)
   .use(questionController)
   .use(takingController)
