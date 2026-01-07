@@ -1,14 +1,12 @@
 import { Elysia, t } from "elysia"
 import { PrismaClient } from "@prisma/client"
-import { seededShuffle } from "../utils/shuffle"
+import { seededShuffle } from "../utils/shuffle" // ตรวจสอบว่ามีไฟล์นี้ตาม Step ก่อนหน้า
 
 const prisma = new PrismaClient()
 
 export const takingController = new Elysia({ prefix: "/take" })
 
   // 1. เริ่มทำข้อสอบ (Start / Resume)
-  // ถ้านักเรียนเคยเข้าสอบแล้ว จะคืนค่า Session เดิม (Resume)
-  // ถ้ายังไม่เคย จะสร้าง Session ใหม่
   .post(
     "/start",
     async ({ body, set }) => {
@@ -30,17 +28,25 @@ export const takingController = new Elysia({ prefix: "/take" })
             return "Exam not found"
           }
 
+          const now = new Date()
+          // คำนวณเวลาหมดอายุ (Server Side) = ปัจจุบัน + ระยะเวลาสอบ (นาที)
+          const expiresAt = new Date(
+            now.getTime() + exam.durationMinutes * 60000
+          )
+
           session = await prisma.examSession.create({
             data: {
               studentId,
               examId,
-              remainingTime: exam.durationMinutes * 60, // แปลงเป็นวินาที
+              startTime: now,
+              expiresAt: expiresAt, // บันทึกเวลาหมดอายุ
+              remainingTime: exam.durationMinutes * 60, // snapshot ค่าเริ่มต้น
               status: "ONGOING",
             },
           })
         }
 
-        // ถ้าถูก Submit ไปแล้ว ห้ามเข้า
+        // ถ้าส่งไปแล้ว ห้ามเข้า
         if (session.status === "SUBMITTED") {
           set.status = 403
           return "Exam already submitted"
@@ -61,30 +67,29 @@ export const takingController = new Elysia({ prefix: "/take" })
     }
   )
 
-  // 2. โหลดข้อมูลการสอบ (Load Exam Content)
-  // *สำคัญ* ต้องไม่ส่ง isCorrect ของ choices ออกไป
+  // 2. โหลดข้อมูลการสอบ (Load Exam Content with Randomization & Timer)
   .get("/session/:sessionId", async ({ params: { sessionId }, set }) => {
     const id = Number(sessionId)
 
-    // 1. ดึงข้อมูล (เหมือนเดิม)
     const session = await prisma.examSession.findUnique({
       where: { id },
       include: {
         student: {
           select: { id: true, username: true, fullName: true, classRoom: true },
-        }, // เอา id มาใช้เป็น seed
+        },
         exam: {
           include: {
             questions: {
               include: {
                 choices: {
+                  // ไม่ส่ง isCorrect ไปที่ Frontend
                   select: { id: true, choiceText: true },
                 },
               },
             },
           },
         },
-        answers: true,
+        answers: true, // โหลดคำตอบเดิม (Resume)
       },
     })
 
@@ -93,25 +98,32 @@ export const takingController = new Elysia({ prefix: "/take" })
       return "Session not found"
     }
 
-    // --- เพิ่ม Logic การสุ่มตรงนี้ ---
+    // --- A. Server-Side Time Calculation ---
+    const now = new Date()
+    // เวลาที่เหลือ (วินาที) = เวลาหมดอายุ - เวลาปัจจุบัน
+    let realRemainingSeconds = Math.floor(
+      (new Date(session.expiresAt).getTime() - now.getTime()) / 1000
+    )
+    if (realRemainingSeconds < 0) realRemainingSeconds = 0
 
-    // Clone ข้อมูลเพื่อไม่ให้กระทบ Object ต้นฉบับ (Optional but safe)
+    // --- B. Randomization Logic ---
+    // Clone ข้อมูลเพื่อไม่ให้กระทบ Object ต้นฉบับ
     const examData = { ...session.exam }
     let questions = [...examData.questions]
 
-    // Seed หลักใช้ Session ID + Student ID (เพื่อให้ Unique ต่อรอบสอบและต่อนักเรียน)
+    // Seed: ใช้ SessionID + StudentID เพื่อให้ลำดับคงที่สำหรับคนเดิมเสมอ
     const baseSeed = session.id + session.student.id
 
-    // 1. สลับข้อ (Random Questions)
+    // 1. สลับข้อ
     if (session.exam.isRandomQuestion) {
       questions = seededShuffle(questions, baseSeed)
     }
 
-    // 2. สลับตัวเลือก (Random Choices)
+    // 2. สลับตัวเลือก
     if (session.exam.isRandomChoice) {
       questions = questions.map((q) => {
         const choices = [...q.choices]
-        // ใช้ seed ที่ต่างกันในแต่ละข้อ (baseSeed + questionId)
+        // ใช้ seed ที่ต่างกันในแต่ละข้อ
         return {
           ...q,
           choices: seededShuffle(choices, baseSeed + q.id),
@@ -119,13 +131,12 @@ export const takingController = new Elysia({ prefix: "/take" })
       })
     }
 
-    // แทนที่ questions เดิมด้วยอันที่สลับแล้ว
     examData.questions = questions
 
-    // ส่งข้อมูลกลับ (โดยใช้ examData ที่สลับแล้ว)
     return {
       ...session,
       exam: examData,
+      remainingTime: realRemainingSeconds, // ส่งเวลาที่คำนวณใหม่
     }
   })
 
@@ -134,26 +145,16 @@ export const takingController = new Elysia({ prefix: "/take" })
     "/answer",
     async ({ body, set }) => {
       const { sessionId, questionId, selectedChoiceId } = body
-
       try {
-        // Upsert: ถ้ามีคำตอบเดิมให้แก้ ถ้าไม่มีให้สร้างใหม่
         const answer = await prisma.studentAnswer.upsert({
           where: {
             sessionId_questionId: { sessionId, questionId },
           },
-          update: {
-            selectedChoiceId,
-            updatedAt: new Date(),
-          },
-          create: {
-            sessionId,
-            questionId,
-            selectedChoiceId,
-          },
+          update: { selectedChoiceId, updatedAt: new Date() },
+          create: { sessionId, questionId, selectedChoiceId },
         })
         return { success: true, savedAt: answer.updatedAt }
       } catch (e) {
-        console.error(e)
         set.status = 500
         return "Save failed"
       }

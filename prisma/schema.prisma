@@ -110,6 +110,7 @@ model ExamSession {
   studentId     Int        @map("student_id")
   examId        Int        @map("exam_id")
   startTime     DateTime   @default(now()) @map("start_time")
+  expiresAt     DateTime   @default(now()) @map("expires_at") 
   remainingTime Int        @map("remaining_time") // Seconds left (Snapshot)
   status        ExamStatus @default(ONGOING)
   socketId      String?    @map("socket_id") // Real-time mapping
