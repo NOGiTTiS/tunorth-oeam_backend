@@ -1,106 +1,146 @@
 import { Elysia, t } from "elysia"
 import { PrismaClient } from "@prisma/client"
+import { getUser } from "../utils/guard" // ฟังก์ชันตรวจสอบ Token
 
 const prisma = new PrismaClient()
 
 export const examController = new Elysia({ prefix: "/exams" })
 
   // 1. ดึงรายการข้อสอบทั้งหมด (Dashboard)
-  .get("/", async ({ set }) => {
+  .get("/", async ({ headers, set }) => {
     try {
+      const user = getUser(headers)
+
+      // ถ้าเป็นนักเรียน ให้เห็นเฉพาะวิชาที่เปิดสอบ (Active)
+      // หรือถ้าเป็นระบบนี้ นักเรียนจะดูผ่าน Dashboard แยก แต่กันไว้ก่อน
+      const whereCondition = user.role === "STUDENT" ? { isActive: true } : {}
+
       const exams = await prisma.exam.findMany({
+        where: whereCondition,
         orderBy: { createdAt: "desc" },
         include: { _count: { select: { questions: true } } },
       })
       return exams
-    } catch (e) {
-      set.status = 500
-      return "Internal Server Error"
+    } catch (e: any) {
+      set.status = e.message.includes("Unauthorized") ? 401 : 500
+      return e.message
     }
   })
 
   // 2. ดึงรายละเอียดข้อสอบ 1 ชุด (หน้า Edit)
-  .get("/:id", async ({ params: { id }, set }) => {
-    const exam = await prisma.exam.findUnique({
-      where: { id: Number(id) },
-      include: {
-        questions: {
-          include: { choices: true },
+  .get("/:id", async ({ params: { id }, headers, set }) => {
+    try {
+      const user = getUser(headers)
+
+      // [SECURITY] ห้ามเด็กนักเรียนแอบดูเฉลยผ่าน Route นี้
+      if (user.role === "STUDENT") {
+        set.status = 403
+        return "Forbidden: Students cannot view exam details"
+      }
+
+      const exam = await prisma.exam.findUnique({
+        where: { id: Number(id) },
+        include: {
+          questions: {
+            include: { choices: true }, // ครูเห็นเฉลยได้
+          },
         },
-      },
-    })
-    if (!exam) {
-      set.status = 404
-      return "Exam not found"
+      })
+
+      if (!exam) {
+        set.status = 404
+        return "Exam not found"
+      }
+      return exam
+    } catch (e: any) {
+      set.status = 401
+      return e.message
     }
-    return exam
   })
 
-  // 3. สร้างชุดข้อสอบใหม่ (Create) - UPDATED!
+  // 3. สร้างชุดข้อสอบใหม่ (Create)
   .post(
     "/",
-    async ({ body, set }) => {
-      // รับค่า isRandomQuestion, isRandomChoice เพิ่มเข้ามา
-      const {
-        teacherId,
-        subjectName,
-        title,
-        durationMinutes,
-        startDatetime,
-        endDatetime,
-        isRandomQuestion,
-        isRandomChoice,
-      } = body
-
+    async ({ body, headers, set }) => {
       try {
+        const user = getUser(headers)
+        if (user.role === "STUDENT") {
+          set.status = 403
+          return "Forbidden"
+        }
+
+        const {
+          subjectName,
+          title,
+          durationMinutes,
+          startDatetime,
+          endDatetime,
+          isRandomQuestion,
+          isRandomChoice,
+        } = body
+
         const newExam = await prisma.exam.create({
           data: {
-            teacherId,
+            teacherId: user.userId, // ใช้ ID จาก Token ของครู
             subjectName,
             title,
             durationMinutes,
             startDatetime: new Date(startDatetime),
             endDatetime: new Date(endDatetime),
             isActive: false,
-            // บันทึกค่าการสุ่ม (ถ้าไม่ส่งมาให้เป็น false)
             isRandomQuestion: isRandomQuestion || false,
             isRandomChoice: isRandomChoice || false,
           },
         })
         return newExam
-      } catch (e) {
+      } catch (e: any) {
         console.error(e)
         set.status = 400
         return "Cannot create exam"
       }
     },
     {
-      // เพิ่ม Validation Schema
       body: t.Object({
-        teacherId: t.Number(),
         subjectName: t.String(),
         title: t.String(),
         durationMinutes: t.Number(),
         startDatetime: t.String(),
         endDatetime: t.String(),
-        isRandomQuestion: t.Optional(t.Boolean()), // Optional
-        isRandomChoice: t.Optional(t.Boolean()), // Optional
+        isRandomQuestion: t.Optional(t.Boolean()),
+        isRandomChoice: t.Optional(t.Boolean()),
       }),
     }
   )
 
   // 4. ลบชุดข้อสอบ
-  .delete("/:id", async ({ params: { id } }) => {
-    await prisma.exam.delete({ where: { id: Number(id) } })
-    return { success: true }
+  .delete("/:id", async ({ params: { id }, headers, set }) => {
+    try {
+      const user = getUser(headers)
+      if (user.role === "STUDENT") {
+        set.status = 403
+        return "Forbidden"
+      }
+
+      await prisma.exam.delete({ where: { id: Number(id) } })
+      return { success: true }
+    } catch (e) {
+      set.status = 400
+      return "Delete failed"
+    }
   })
 
   // 5. เปิด/ปิด การสอบ (Toggle Active)
   .patch(
     "/:id/toggle",
-    async ({ params: { id }, body, set }) => {
-      const { isActive } = body as { isActive: boolean }
+    async ({ params: { id }, body, headers, set }) => {
       try {
+        const user = getUser(headers)
+        if (user.role === "STUDENT") {
+          set.status = 403
+          return "Forbidden"
+        }
+
+        const { isActive } = body as { isActive: boolean }
         const updated = await prisma.exam.update({
           where: { id: Number(id) },
           data: { isActive },
@@ -117,8 +157,14 @@ export const examController = new Elysia({ prefix: "/exams" })
   )
 
   // 6. ดึงสถานะนักเรียน (Monitor List)
-  .get("/:id/sessions", async ({ params: { id }, set }) => {
+  .get("/:id/sessions", async ({ params: { id }, headers, set }) => {
     try {
+      const user = getUser(headers)
+      if (user.role === "STUDENT") {
+        set.status = 403
+        return "Forbidden"
+      }
+
       const sessions = await prisma.examSession.findMany({
         where: { examId: Number(id) },
         include: {
@@ -135,9 +181,15 @@ export const examController = new Elysia({ prefix: "/exams" })
     }
   })
 
-  // 7. ดึงรายงานผลคะแนน (Report)
-  .get("/:id/report", async ({ params: { id }, set }) => {
+  // 7. ดึงรายงานผลคะแนน (Report & Calculation)
+  .get("/:id/report", async ({ params: { id }, headers, set }) => {
     try {
+      const user = getUser(headers)
+      if (user.role === "STUDENT") {
+        set.status = 403
+        return "Forbidden"
+      }
+
       const examId = Number(id)
 
       // 1. ดึงเฉลย
@@ -155,7 +207,7 @@ export const examController = new Elysia({ prefix: "/exams" })
         return "Exam not found"
       }
 
-      // 2. ดึงคำตอบ
+      // 2. ดึงคำตอบของนักเรียนทั้งหมด
       const sessions = await prisma.examSession.findMany({
         where: { examId },
         include: {
@@ -173,11 +225,16 @@ export const examController = new Elysia({ prefix: "/exams" })
 
         exam.questions.forEach((q) => {
           totalScore += q.score
+
+          // หาคำตอบของนักเรียนในข้อนี้
           const studentAns = session.answers.find((a) => a.questionId === q.id)
+
           if (studentAns && studentAns.selectedChoiceId) {
+            // หา Choice ที่นักเรียนเลือก
             const selectedChoice = q.choices.find(
               (c) => c.id === studentAns.selectedChoiceId
             )
+            // ตรวจคำตอบ
             if (selectedChoice?.isCorrect) {
               obtainedScore += q.score
             }
