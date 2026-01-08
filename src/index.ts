@@ -11,6 +11,7 @@ import { questionController } from "./controllers/question.controller"
 import { takingController } from "./controllers/taking.controller"
 import { userController } from "./controllers/user.controller"
 import { uploadController } from "./controllers/upload.controller"
+import { adminController } from "./controllers/admin.controller"
 
 // Import Cron Job
 import { startCronJobs } from "./cron"
@@ -30,6 +31,7 @@ const app = new Elysia()
   .use(questionController)
   .use(takingController)
   .use(uploadController)
+  .use(adminController)
 
   .get("/", () => "TUNorth-OEAM API is Running 🚀")
   .listen(8000)
