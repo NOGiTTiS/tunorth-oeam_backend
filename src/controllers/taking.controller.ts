@@ -1,67 +1,93 @@
 import { Elysia, t } from "elysia"
 import { PrismaClient } from "@prisma/client"
-import { seededShuffle } from "../utils/shuffle" // ต้องมีไฟล์นี้ใน utils
-import { getUser } from "../utils/guard" // ต้องมีไฟล์นี้ใน utils
+import { seededShuffle } from "../utils/shuffle"
+import { getUser } from "../utils/guard"
 
 const prisma = new PrismaClient()
 
 export const takingController = new Elysia({ prefix: "/take" })
 
-  // 1. เริ่มทำข้อสอบ (Start / Resume)
+  // 1. เริ่มทำข้อสอบ (Start / Resume) -> เช็ค Schedule ของห้องเรียน
   .post(
     "/start",
     async ({ body, headers, set }) => {
       try {
-        // [STRICT] 1. ตรวจสอบสิทธิ์ผู้ใช้งาน
+        // [STRICT] ตรวจสอบสิทธิ์
         const user = getUser(headers)
-
-        // [STRICT] 2. ตรวจสอบว่านักเรียนเริ่มสอบให้ตัวเองเท่านั้น (กันรับจ้างสอบ)
         if (user.role === "STUDENT" && body.studentId !== user.userId) {
           set.status = 403
-          return "Forbidden: You cannot start exam for others"
+          return "Forbidden: Cannot start for others"
         }
 
         const { studentId, examId } = body
 
-        // [STRICT] 3. ตรวจสอบสถานะข้อสอบ
+        // [NEW LOGIC] 1. ตรวจสอบว่ามี Schedule สำหรับห้องเรียนของนักเรียนหรือไม่
+        if (!user.classRoom) {
+          set.status = 403
+          return "Student has no classroom assigned"
+        }
+
+        const schedule = await prisma.examSchedule.findFirst({
+          where: {
+            examId: examId,
+            classRoom: user.classRoom,
+            isActive: true, // ต้องเปิด Active แล้วเท่านั้น
+          },
+        })
+
+        if (!schedule) {
+          set.status = 403
+          return "Exam is not scheduled or not active for your class"
+        }
+
+        // [NEW LOGIC] 2. ตรวจสอบเวลาปัจจุบัน (ต้องอยู่ในช่วง Start - End ของตาราง)
+        const now = new Date()
+        if (now < schedule.startTime || now > schedule.endTime) {
+          set.status = 403
+          return "Outside of exam hours"
+        }
+
+        // 3. หา Exam หลักเพื่อเอา Duration
         const exam = await prisma.exam.findUnique({ where: { id: examId } })
         if (!exam) {
           set.status = 404
           return "Exam not found"
         }
-        if (!exam.isActive) {
-          set.status = 403
-          return "Exam is closed"
-        }
 
-        // 4. ค้นหา Session เดิม หรือ สร้างใหม่
+        // 4. Find or Create Session
         let session = await prisma.examSession.findUnique({
           where: { studentId_examId: { studentId, examId } },
         })
 
         if (!session) {
-          const now = new Date()
-          // คำนวณเวลาหมดอายุ (Server Side) = ปัจจุบัน + ระยะเวลาสอบ
-          const expiresAt = new Date(
+          // [NEW LOGIC] 3. คำนวณ expiresAt
+          // หมดเวลาเมื่อ: (เริ่มทำ + ระยะเวลาสอบ) หรือ (หมดเวลาของ Schedule) อย่างใดอย่างหนึ่งถึงก่อน
+          const durationExpires = new Date(
             now.getTime() + exam.durationMinutes * 60000
           )
+          const scheduleExpires = schedule.endTime
+
+          // เลือกเวลาที่สั้นกว่า (Min)
+          const finalExpires =
+            durationExpires < scheduleExpires
+              ? durationExpires
+              : scheduleExpires
 
           session = await prisma.examSession.create({
             data: {
               studentId,
               examId,
               startTime: now,
-              expiresAt: expiresAt,
-              remainingTime: exam.durationMinutes * 60, // snapshot ค่าเริ่มต้น
+              expiresAt: finalExpires,
+              remainingTime: exam.durationMinutes * 60,
               status: "ONGOING",
             },
           })
         }
 
-        // ถ้าส่งไปแล้ว ห้ามเข้าซ้ำ
         if (session.status === "SUBMITTED") {
           set.status = 403
-          return { status: "SUBMITTED", message: "Exam already submitted" }
+          return "Exam already submitted"
         }
 
         return { sessionId: session.id, status: session.status }
@@ -79,7 +105,7 @@ export const takingController = new Elysia({ prefix: "/take" })
     }
   )
 
-  // 2. โหลดข้อมูลการสอบ (Load Session + Timer + Randomization)
+  // 2. โหลดข้อมูลการสอบ (Load Session)
   .get(
     "/session/:sessionId",
     async ({ params: { sessionId }, headers, set }) => {
@@ -102,15 +128,12 @@ export const takingController = new Elysia({ prefix: "/take" })
               include: {
                 questions: {
                   include: {
-                    choices: {
-                      // [SECURITY] ไม่ส่ง field isCorrect ไปที่ Frontend
-                      select: { id: true, choiceText: true },
-                    },
+                    choices: { select: { id: true, choiceText: true } },
                   },
                 },
               },
             },
-            answers: true, // โหลดคำตอบเดิม (Resume)
+            answers: true,
           },
         })
 
@@ -119,51 +142,39 @@ export const takingController = new Elysia({ prefix: "/take" })
           return "Session not found"
         }
 
-        // [STRICT] ตรวจสอบความเป็นเจ้าของ (อนุญาตให้ Admin/Teacher ดูได้เพื่อ Monitor)
         if (user.role === "STUDENT" && session.studentId !== user.userId) {
           set.status = 403
-          return "Forbidden: This is not your session"
+          return "Forbidden"
         }
 
-        // --- A. Server-Side Time Calculation ---
+        // Server-Side Time Calculation
         const now = new Date()
-        // เวลาที่เหลือจริง (วินาที) = เวลาหมดอายุ - เวลาปัจจุบัน
         let realRemainingSeconds = Math.floor(
           (new Date(session.expiresAt).getTime() - now.getTime()) / 1000
         )
         if (realRemainingSeconds < 0) realRemainingSeconds = 0
 
-        // --- B. Randomization Logic ---
-        // Clone ข้อมูลเพื่อไม่ให้กระทบ Object ต้นฉบับ
+        // Randomization Logic
         const examData = { ...session.exam }
         let questions = [...examData.questions]
-
-        // Seed: ใช้ SessionID + StudentID เพื่อให้ลำดับคงที่สำหรับคนเดิมเสมอ
         const baseSeed = session.id + session.student.id
 
-        // สลับข้อ
         if (session.exam.isRandomQuestion) {
           questions = seededShuffle(questions, baseSeed)
         }
 
-        // สลับตัวเลือก
         if (session.exam.isRandomChoice) {
-          questions = questions.map((q) => {
-            const choices = [...q.choices]
-            // ใช้ seed ที่ต่างกันในแต่ละข้อ (baseSeed + questionId)
-            return {
-              ...q,
-              choices: seededShuffle(choices, baseSeed + q.id),
-            }
-          })
+          questions = questions.map((q) => ({
+            ...q,
+            choices: seededShuffle([...q.choices], baseSeed + q.id),
+          }))
         }
-
         examData.questions = questions
 
         return {
           ...session,
           exam: examData,
-          remainingTime: realRemainingSeconds, // ส่งเวลาที่คำนวณใหม่
+          remainingTime: realRemainingSeconds,
         }
       } catch (e: any) {
         set.status = 401
@@ -172,7 +183,7 @@ export const takingController = new Elysia({ prefix: "/take" })
     }
   )
 
-  // 3. บันทึกคำตอบ (Auto-save)
+  // 3. บันทึกคำตอบ
   .post(
     "/answer",
     async ({ body, headers, set }) => {
@@ -180,51 +191,40 @@ export const takingController = new Elysia({ prefix: "/take" })
         const user = getUser(headers)
         const { sessionId, questionId, selectedChoiceId } = body
 
-        // [STRICT] 1. ดึง Session มาเช็คก่อน
         const session = await prisma.examSession.findUnique({
           where: { id: sessionId },
         })
-
         if (!session) {
           set.status = 404
           return "Session not found"
         }
 
-        // [STRICT] 2. เช็คเจ้าของ
         if (session.studentId !== user.userId) {
           set.status = 403
-          return "Forbidden: Not your session"
+          return "Forbidden"
         }
-
-        // [STRICT] 3. เช็คสถานะ (ต้อง ONGOING เท่านั้น)
         if (session.status !== "ONGOING") {
           set.status = 403
-          return "Exam is closed/locked/submitted"
+          return "Exam closed"
         }
 
-        // [STRICT] 4. เช็คเวลา (ต้องไม่หมดอายุ)
-        // ยอมให้ Delay ได้นิดหน่อย (เช่น 10-20 วินาที) เผื่อ Latency
-        const gracePeriod = 20 * 1000
+        // Grace period 20s
         if (
           new Date().getTime() >
-          new Date(session.expiresAt).getTime() + gracePeriod
+          new Date(session.expiresAt).getTime() + 20000
         ) {
           set.status = 403
           return "Time is up"
         }
 
-        // ผ่านทุกด่าน -> บันทึกได้
         const answer = await prisma.studentAnswer.upsert({
-          where: {
-            sessionId_questionId: { sessionId, questionId },
-          },
+          where: { sessionId_questionId: { sessionId, questionId } },
           update: { selectedChoiceId, updatedAt: new Date() },
           create: { sessionId, questionId, selectedChoiceId },
         })
 
         return { success: true, savedAt: answer.updatedAt }
-      } catch (e: any) {
-        console.error(e)
+      } catch (e) {
         set.status = 500
         return "Save failed"
       }
@@ -238,7 +238,7 @@ export const takingController = new Elysia({ prefix: "/take" })
     }
   )
 
-  // 4. ส่งข้อสอบ (Submit)
+  // 4. ส่งข้อสอบ
   .post(
     "/submit",
     async ({ body, headers, set }) => {
@@ -254,13 +254,11 @@ export const takingController = new Elysia({ prefix: "/take" })
           return "Not found"
         }
 
-        // [STRICT] เช็คเจ้าของ
         if (session.studentId !== user.userId) {
           set.status = 403
           return "Forbidden"
         }
 
-        // Update status
         await prisma.examSession.update({
           where: { id: sessionId },
           data: { status: "SUBMITTED" },

@@ -51,26 +51,44 @@ model User {
 }
 
 // 2. Exams Table
+// 1. ตาราง Exams (เก็บแค่เนื้อหา)
 model Exam {
-  id              Int       @id @default(autoincrement())
-  teacherId       Int       @map("teacher_id")
-  subjectName     String    @map("subject_name")
-  title           String
-  durationMinutes Int       @map("duration_minutes")
-  startDatetime   DateTime  @map("start_datetime")
-  endDatetime     DateTime  @map("end_datetime")
-  isActive        Boolean   @default(false) @map("is_active")
-  createdAt       DateTime  @default(now()) @map("created_at")
-  updatedAt       DateTime  @updatedAt @map("updated_at")
+  id               Int      @id @default(autoincrement())
+  teacherId        Int      @map("teacher_id")
+  subjectName      String   @map("subject_name")
+  title            String
+  durationMinutes  Int      @map("duration_minutes") // ระยะเวลาสอบ (เช่น 60 นาที) ยังอยู่ที่นี่
+  
+  // ย้าย field เวลาและการเปิดปิด ไปที่ตาราง Schedule แทน
+  // startDatetime DateTime
+  // endDatetime   DateTime
+  // isActive      Boolean
+
   isRandomQuestion Boolean  @default(false) @map("is_random_question")
   isRandomChoice   Boolean  @default(false) @map("is_random_choice")
+  createdAt        DateTime @default(now()) @map("created_at")
 
-  // Relations
-  teacher   User          @relation("TeacherExams", fields: [teacherId], references: [id])
+  teacher   User           @relation("TeacherExams", fields: [teacherId], references: [id])
   questions Question[]
+  schedules ExamSchedule[] // Relation ใหม่
   sessions  ExamSession[]
 
   @@map("exams")
+}
+
+// 2. ตารางใหม่: ExamSchedules (กำหนดเวลาสอบแยกตามห้อง)
+model ExamSchedule {
+  id        Int      @id @default(autoincrement())
+  examId    Int      @map("exam_id")
+  classRoom String   @map("class_room") // เช่น "6/1", "6/2"
+  
+  startTime DateTime @map("start_time")
+  endTime   DateTime @map("end_time")
+  isActive  Boolean  @default(false) @map("is_active")
+
+  exam      Exam     @relation(fields: [examId], references: [id], onDelete: Cascade)
+
+  @@map("exam_schedules")
 }
 
 // 3. Questions Table
