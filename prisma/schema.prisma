@@ -96,6 +96,7 @@ model Question {
   id           Int          @id @default(autoincrement())
   examId       Int          @map("exam_id")
   questionText String       @map("question_text") @db.Text
+  imageUrl     String?      @map("image_url") 
   questionType QuestionType @default(MCQ) @map("question_type")
   score        Int          @default(1)
   createdAt    DateTime     @default(now()) @map("created_at")
@@ -113,6 +114,7 @@ model Choice {
   id           Int     @id @default(autoincrement())
   questionId   Int     @map("question_id")
   choiceText   String  @map("choice_text") @db.Text
+  imageUrl     String? @map("image_url")
   isCorrect    Boolean @default(false) @map("is_correct")
 
   // Relations

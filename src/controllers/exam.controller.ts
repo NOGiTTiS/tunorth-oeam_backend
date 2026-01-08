@@ -9,25 +9,39 @@ export const examController = new Elysia({ prefix: "/exams" })
   // 1. ดึงรายการข้อสอบทั้งหมด (Dashboard)
   .get("/", async ({ headers, set }) => {
     try {
-      const user = getUser(headers)
+      // 1. แกะ Token เอาแค่ ID
+      const tokenUser = getUser(headers)
 
-      // กรณีเป็นนักเรียน: ดึงเฉพาะวิชาที่มีตารางสอบของห้องตัวเอง และเปิด Active อยู่
-      if (user.role === "STUDENT") {
+      // [FIX] 2. ดึงข้อมูล User ล่าสุดจาก Database (เพื่อเอาห้องเรียนปัจจุบัน)
+      const currentUser = await prisma.user.findUnique({
+        where: { id: tokenUser.userId },
+      })
+
+      if (!currentUser) {
+        set.status = 401
+        return "User not found"
+      }
+
+      // กรณีเป็นนักเรียน: กรองตามห้องเรียนปัจจุบัน (Real-time ClassRoom)
+      if (currentUser.role === "STUDENT") {
+        // ถ้าไม่มีห้องเรียน ให้ไม่เห็นอะไรเลย
+        if (!currentUser.classRoom) return []
+
         const exams = await prisma.exam.findMany({
           where: {
             schedules: {
               some: {
-                classRoom: user.classRoom, // ตรงกับห้องนักเรียน
-                isActive: true, // ครูเปิดให้สอบแล้ว
+                classRoom: currentUser.classRoom, // ใช้ค่าล่าสุดจาก DB
+                isActive: true,
               },
             },
           },
           include: {
             _count: { select: { questions: true } },
-            // ดึง Schedule ของห้องตัวเองมาด้วย เพื่อแสดงเวลาสอบหน้า Dashboard
+            // ดึง Schedule ของห้องตัวเองมาด้วย
             schedules: {
-              where: { classRoom: user.classRoom },
-              select: { startTime: true, endTime: true },
+              where: { classRoom: currentUser.classRoom },
+              select: { startTime: true, endTime: true, isActive: true },
             },
           },
           orderBy: { createdAt: "desc" },
@@ -37,14 +51,10 @@ export const examController = new Elysia({ prefix: "/exams" })
 
       // กรณีเป็นครู/Admin: เห็นทั้งหมด
       const exams = await prisma.exam.findMany({
-        where: {
-          // ถ้าต้องการกรองเฉพาะของครูคนนั้นให้เปิดบรรทัดล่าง
-          // teacherId: user.role === 'TEACHER' ? user.userId : undefined
-        },
         orderBy: { createdAt: "desc" },
         include: {
           _count: { select: { questions: true } },
-          schedules: true, // ครูเห็นตารางสอบทั้งหมด
+          schedules: true,
         },
       })
       return exams
@@ -211,19 +221,127 @@ export const examController = new Elysia({ prefix: "/exams" })
     }
   )
 
-  // 6. ลบข้อสอบ
+  // [NEW] แก้ไขรายละเอียดข้อสอบ (Update Exam Metadata)
+  .put(
+    "/:id",
+    async ({ params: { id }, body, headers, set }) => {
+      try {
+        const user = getUser(headers)
+        if (user.role === "STUDENT") {
+          set.status = 403
+          return "Forbidden"
+        }
+
+        const {
+          subjectName,
+          title,
+          durationMinutes,
+          isRandomQuestion,
+          isRandomChoice,
+        } = body
+
+        const updatedExam = await prisma.exam.update({
+          where: { id: Number(id) },
+          data: {
+            subjectName,
+            title,
+            durationMinutes,
+            isRandomQuestion,
+            isRandomChoice,
+          },
+        })
+
+        return updatedExam
+      } catch (e) {
+        console.error(e)
+        set.status = 400
+        return "Update failed"
+      }
+    },
+    {
+      body: t.Object({
+        subjectName: t.String(),
+        title: t.String(),
+        durationMinutes: t.Number(),
+        isRandomQuestion: t.Boolean(),
+        isRandomChoice: t.Boolean(),
+      }),
+    }
+  )
+
+  // 6. ลบชุดข้อสอบ (Cascading Delete Manual)
   .delete("/:id", async ({ params: { id }, headers, set }) => {
     try {
       const user = getUser(headers)
+      // อนุญาตเฉพาะครูและแอดมิน
       if (user.role === "STUDENT") {
         set.status = 403
         return "Forbidden"
       }
-      await prisma.exam.delete({ where: { id: Number(id) } })
+
+      const examId = Number(id)
+
+      // ใช้ Transaction เพื่อลบข้อมูลให้หมดจดทุกตาราง
+      await prisma.$transaction(async (tx) => {
+        // 1. หา Session การสอบทั้งหมดของวิชานี้
+        const sessions = await tx.examSession.findMany({
+          where: { examId },
+          select: { id: true },
+        })
+        const sessionIds = sessions.map((s) => s.id)
+
+        if (sessionIds.length > 0) {
+          // 2. ลบคำตอบของนักเรียน (StudentAnswer)
+          await tx.studentAnswer.deleteMany({
+            where: { sessionId: { in: sessionIds } },
+          })
+
+          // 3. ลบประวัติการโกง (CheatingLog)
+          await tx.cheatingLog.deleteMany({
+            where: { sessionId: { in: sessionIds } },
+          })
+
+          // 4. ลบ Session การสอบ (ExamSession)
+          await tx.examSession.deleteMany({
+            where: { id: { in: sessionIds } },
+          })
+        }
+
+        // 5. ลบตารางสอบ (ExamSchedule)
+        await tx.examSchedule.deleteMany({
+          where: { examId },
+        })
+
+        // 6. ลบตัวเลือก (Choice) - เผื่อกรณี Schema ไม่ได้ทำ Cascade
+        // หา Question ID ทั้งหมดก่อน
+        const questions = await tx.question.findMany({
+          where: { examId },
+          select: { id: true },
+        })
+        const questionIds = questions.map((q) => q.id)
+
+        if (questionIds.length > 0) {
+          await tx.choice.deleteMany({
+            where: { questionId: { in: questionIds } },
+          })
+        }
+
+        // 7. ลบโจทย์ (Question)
+        await tx.question.deleteMany({
+          where: { examId },
+        })
+
+        // 8. สุดท้าย... ลบตัวข้อสอบ (Exam)
+        await tx.exam.delete({
+          where: { id: examId },
+        })
+      })
+
       return { success: true }
-    } catch (e) {
+    } catch (e: any) {
+      console.error("Delete Error:", e) // ดู Error จริงใน Terminal ฝั่ง Backend
       set.status = 400
-      return "Delete failed"
+      return "Delete failed: " + e.message
     }
   })
 
