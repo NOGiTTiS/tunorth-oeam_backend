@@ -9,12 +9,9 @@ export const examController = new Elysia({ prefix: "/exams" })
   // 1. ดึงรายการข้อสอบทั้งหมด (Dashboard)
   .get("/", async ({ headers, set }) => {
     try {
-      // 1. แกะ Token เอาแค่ ID
-      const tokenUser = getUser(headers)
-
-      // [FIX] 2. ดึงข้อมูล User ล่าสุดจาก Database (เพื่อเอาห้องเรียนปัจจุบัน)
+      const user = getUser(headers)
       const currentUser = await prisma.user.findUnique({
-        where: { id: tokenUser.userId },
+        where: { id: user.userId },
       })
 
       if (!currentUser) {
@@ -22,34 +19,79 @@ export const examController = new Elysia({ prefix: "/exams" })
         return "User not found"
       }
 
-      // กรณีเป็นนักเรียน: กรองตามห้องเรียนปัจจุบัน (Real-time ClassRoom)
+      // --- กรณีเป็นนักเรียน: ดึงเฉพาะของห้องตัวเอง + คำนวณคะแนน ---
       if (currentUser.role === "STUDENT") {
-        // ถ้าไม่มีห้องเรียน ให้ไม่เห็นอะไรเลย
         if (!currentUser.classRoom) return []
 
         const exams = await prisma.exam.findMany({
           where: {
             schedules: {
-              some: {
-                classRoom: currentUser.classRoom, // ใช้ค่าล่าสุดจาก DB
-                isActive: true,
-              },
+              some: { classRoom: currentUser.classRoom, isActive: true },
             },
           },
           include: {
             _count: { select: { questions: true } },
-            // ดึง Schedule ของห้องตัวเองมาด้วย
             schedules: {
               where: { classRoom: currentUser.classRoom },
               select: { startTime: true, endTime: true, isActive: true },
             },
+            // [NEW] ดึง Session ของนักเรียนคนนี้มาด้วย
+            sessions: {
+              where: { studentId: currentUser.id },
+              include: { answers: true },
+            },
+            // [NEW] ดึงโจทย์และเฉลยมาคำนวณ (แต่จะไม่ส่งกลับไป Frontend ทั้งหมด)
+            questions: {
+              include: { choices: true },
+            },
           },
           orderBy: { createdAt: "desc" },
         })
-        return exams
+
+        // Map ข้อมูลเพื่อคำนวณคะแนนและสถานะ
+        const result = exams.map((exam) => {
+          const session = exam.sessions[0] // Session ของนักเรียนคนนี้
+          let myScore: number | null = null
+          let totalScore = 0
+
+          // คำนวณคะแนนเต็มเสมอ
+          exam.questions.forEach((q) => (totalScore += q.score))
+
+          // Logic คำนวณคะแนนที่ได้ (เฉพาะเมื่อส่งแล้ว และ ครูเปิด Show Score)
+          if (
+            session &&
+            (session.status === "SUBMITTED" || session.status === "LOCKED") &&
+            exam.showScore
+          ) {
+            myScore = 0
+            exam.questions.forEach((q) => {
+              const studentAns = session.answers.find(
+                (a) => a.questionId === q.id
+              )
+              if (studentAns?.selectedChoiceId) {
+                const correctChoice = q.choices.find((c) => c.isCorrect)
+                if (correctChoice?.id === studentAns.selectedChoiceId) {
+                  myScore! += q.score
+                }
+              }
+            })
+          }
+
+          // ตัดข้อมูล Sensitive (เฉลย) ออกก่อนส่งกลับ
+          const { questions, sessions, ...examData } = exam
+
+          return {
+            ...examData,
+            studentSession: session ? { status: session.status } : null,
+            myScore, // คะแนนที่ได้ (หรือ null ถ้ายังไม่โชว์)
+            totalScore, // คะแนนเต็ม
+          }
+        })
+
+        return result
       }
 
-      // กรณีเป็นครู/Admin: เห็นทั้งหมด
+      // --- กรณีเป็นครู/Admin: เห็นทั้งหมดเหมือนเดิม ---
       const exams = await prisma.exam.findMany({
         orderBy: { createdAt: "desc" },
         include: {
@@ -64,8 +106,7 @@ export const examController = new Elysia({ prefix: "/exams" })
     }
   })
 
-  // 2. สร้างชุดข้อสอบใหม่ (Content Only)
-  // *หมายเหตุ: ตัด start/end datetime ออก เพราะย้ายไป Schedule
+  // 2. สร้างชุดข้อสอบใหม่ (Create)
   .post(
     "/",
     async ({ body, headers, set }) => {
@@ -92,13 +133,13 @@ export const examController = new Elysia({ prefix: "/exams" })
             durationMinutes,
             isRandomQuestion: isRandomQuestion || false,
             isRandomChoice: isRandomChoice || false,
+            showScore: false, // Default ปิดไว้
           },
         })
         return newExam
-      } catch (e: any) {
-        console.error(e)
+      } catch (e) {
         set.status = 400
-        return "Cannot create exam"
+        return "Error"
       }
     },
     {
@@ -112,7 +153,7 @@ export const examController = new Elysia({ prefix: "/exams" })
     }
   )
 
-  // 3. เพิ่มตารางสอบ (Schedules) ให้ห้องเรียน
+  // 3. เพิ่มตารางสอบ (Schedules)
   .post(
     "/:id/schedules",
     async ({ params: { id }, body, headers, set }) => {
@@ -125,7 +166,6 @@ export const examController = new Elysia({ prefix: "/exams" })
 
         const { classRooms, startTime, endTime } = body
 
-        // สร้าง Schedule ทีละห้อง
         await prisma.$transaction(
           classRooms.map((room: string) =>
             prisma.examSchedule.create({
@@ -134,7 +174,7 @@ export const examController = new Elysia({ prefix: "/exams" })
                 classRoom: room,
                 startTime: new Date(startTime),
                 endTime: new Date(endTime),
-                isActive: false, // Default ปิดไว้ก่อน
+                isActive: false,
               },
             })
           )
@@ -154,7 +194,7 @@ export const examController = new Elysia({ prefix: "/exams" })
     }
   )
 
-  // 4. ดึงตารางสอบของวิชาหนึ่งๆ (สำหรับครู)
+  // 4. ดึงตารางสอบ
   .get("/:id/schedules", async ({ params: { id }, headers, set }) => {
     try {
       const user = getUser(headers)
@@ -173,7 +213,7 @@ export const examController = new Elysia({ prefix: "/exams" })
     }
   })
 
-  // 5. เปิด/ปิด การสอบตามตาราง (Toggle Schedule)
+  // 5. เปิด/ปิด ตารางสอบ
   .patch(
     "/schedules/:scheduleId/toggle",
     async ({ params: { scheduleId }, body, headers, set }) => {
@@ -199,7 +239,7 @@ export const examController = new Elysia({ prefix: "/exams" })
     }
   )
 
-  // [NEW] ลบตารางสอบ (Delete Schedule)
+  // 6. ลบตารางสอบ
   .delete(
     "/schedules/:scheduleId",
     async ({ params: { scheduleId }, headers, set }) => {
@@ -210,9 +250,7 @@ export const examController = new Elysia({ prefix: "/exams" })
           return "Forbidden"
         }
 
-        await prisma.examSchedule.delete({
-          where: { id: Number(scheduleId) },
-        })
+        await prisma.examSchedule.delete({ where: { id: Number(scheduleId) } })
         return { success: true }
       } catch (e) {
         set.status = 400
@@ -221,7 +259,7 @@ export const examController = new Elysia({ prefix: "/exams" })
     }
   )
 
-  // [NEW] แก้ไขรายละเอียดข้อสอบ (Update Exam Metadata)
+  // 7. แก้ไขรายละเอียดข้อสอบ (Update Settings)
   .put(
     "/:id",
     async ({ params: { id }, body, headers, set }) => {
@@ -238,6 +276,7 @@ export const examController = new Elysia({ prefix: "/exams" })
           durationMinutes,
           isRandomQuestion,
           isRandomChoice,
+          showScore, // [NEW] รับค่านี้เพิ่ม
         } = body
 
         const updatedExam = await prisma.exam.update({
@@ -248,9 +287,9 @@ export const examController = new Elysia({ prefix: "/exams" })
             durationMinutes,
             isRandomQuestion,
             isRandomChoice,
+            showScore, // [NEW] อัปเดตลง DB
           },
         })
-
         return updatedExam
       } catch (e) {
         console.error(e)
@@ -265,15 +304,15 @@ export const examController = new Elysia({ prefix: "/exams" })
         durationMinutes: t.Number(),
         isRandomQuestion: t.Boolean(),
         isRandomChoice: t.Boolean(),
+        showScore: t.Optional(t.Boolean()), // [NEW] Optional
       }),
     }
   )
 
-  // 6. ลบชุดข้อสอบ (Cascading Delete Manual)
+  // 8. ลบชุดข้อสอบ (Cascading Delete)
   .delete("/:id", async ({ params: { id }, headers, set }) => {
     try {
       const user = getUser(headers)
-      // อนุญาตเฉพาะครูและแอดมิน
       if (user.role === "STUDENT") {
         set.status = 403
         return "Forbidden"
@@ -281,9 +320,7 @@ export const examController = new Elysia({ prefix: "/exams" })
 
       const examId = Number(id)
 
-      // ใช้ Transaction เพื่อลบข้อมูลให้หมดจดทุกตาราง
       await prisma.$transaction(async (tx) => {
-        // 1. หา Session การสอบทั้งหมดของวิชานี้
         const sessions = await tx.examSession.findMany({
           where: { examId },
           select: { id: true },
@@ -291,29 +328,17 @@ export const examController = new Elysia({ prefix: "/exams" })
         const sessionIds = sessions.map((s) => s.id)
 
         if (sessionIds.length > 0) {
-          // 2. ลบคำตอบของนักเรียน (StudentAnswer)
           await tx.studentAnswer.deleteMany({
             where: { sessionId: { in: sessionIds } },
           })
-
-          // 3. ลบประวัติการโกง (CheatingLog)
           await tx.cheatingLog.deleteMany({
             where: { sessionId: { in: sessionIds } },
           })
-
-          // 4. ลบ Session การสอบ (ExamSession)
-          await tx.examSession.deleteMany({
-            where: { id: { in: sessionIds } },
-          })
+          await tx.examSession.deleteMany({ where: { id: { in: sessionIds } } })
         }
 
-        // 5. ลบตารางสอบ (ExamSchedule)
-        await tx.examSchedule.deleteMany({
-          where: { examId },
-        })
+        await tx.examSchedule.deleteMany({ where: { examId } })
 
-        // 6. ลบตัวเลือก (Choice) - เผื่อกรณี Schema ไม่ได้ทำ Cascade
-        // หา Question ID ทั้งหมดก่อน
         const questions = await tx.question.findMany({
           where: { examId },
           select: { id: true },
@@ -326,26 +351,19 @@ export const examController = new Elysia({ prefix: "/exams" })
           })
         }
 
-        // 7. ลบโจทย์ (Question)
-        await tx.question.deleteMany({
-          where: { examId },
-        })
-
-        // 8. สุดท้าย... ลบตัวข้อสอบ (Exam)
-        await tx.exam.delete({
-          where: { id: examId },
-        })
+        await tx.question.deleteMany({ where: { examId } })
+        await tx.exam.delete({ where: { id: examId } })
       })
 
       return { success: true }
     } catch (e: any) {
-      console.error("Delete Error:", e) // ดู Error จริงใน Terminal ฝั่ง Backend
+      console.error("Delete Error:", e)
       set.status = 400
       return "Delete failed: " + e.message
     }
   })
 
-  // 7. ดึงรายละเอียดข้อสอบ (Deep Detail for Teacher)
+  // 9. ดึงรายละเอียดข้อสอบ (สำหรับ Teacher)
   .get("/:id", async ({ params: { id }, headers, set }) => {
     try {
       const user = getUser(headers)
@@ -356,9 +374,7 @@ export const examController = new Elysia({ prefix: "/exams" })
 
       const exam = await prisma.exam.findUnique({
         where: { id: Number(id) },
-        include: {
-          questions: { include: { choices: true } },
-        },
+        include: { questions: { include: { choices: true } } },
       })
       if (!exam) {
         set.status = 404
@@ -371,7 +387,7 @@ export const examController = new Elysia({ prefix: "/exams" })
     }
   })
 
-  // 8. Monitor List (ดูรายชื่อคนสอบตามห้อง)
+  // 10. Monitor List
   .get("/:id/sessions", async ({ params: { id }, headers, set }) => {
     try {
       const user = getUser(headers)
@@ -380,7 +396,6 @@ export const examController = new Elysia({ prefix: "/exams" })
         return "Forbidden"
       }
 
-      // อาจจะเพิ่ม filter ตาม Schedule ห้องได้ในอนาคต
       const sessions = await prisma.examSession.findMany({
         where: { examId: Number(id) },
         include: {
@@ -397,7 +412,7 @@ export const examController = new Elysia({ prefix: "/exams" })
     }
   })
 
-  // 9. Report
+  // 11. Report
   .get("/:id/report", async ({ params: { id }, headers, set }) => {
     try {
       const user = getUser(headers)

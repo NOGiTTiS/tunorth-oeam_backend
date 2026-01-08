@@ -58,15 +58,11 @@ model Exam {
   subjectName      String   @map("subject_name")
   title            String
   durationMinutes  Int      @map("duration_minutes") // ระยะเวลาสอบ (เช่น 60 นาที) ยังอยู่ที่นี่
-  
-  // ย้าย field เวลาและการเปิดปิด ไปที่ตาราง Schedule แทน
-  // startDatetime DateTime
-  // endDatetime   DateTime
-  // isActive      Boolean
 
   isRandomQuestion Boolean  @default(false) @map("is_random_question")
   isRandomChoice   Boolean  @default(false) @map("is_random_choice")
   createdAt        DateTime @default(now()) @map("created_at")
+  showScore        Boolean  @default(false) @map("show_score")
 
   teacher   User           @relation("TeacherExams", fields: [teacherId], references: [id])
   questions Question[]
