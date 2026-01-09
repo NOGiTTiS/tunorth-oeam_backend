@@ -227,30 +227,23 @@ export const takingController = new Elysia({ prefix: "/take" })
         const user = getUser(headers)
         const { sessionId, questionId, selectedChoiceId } = body
 
-        // [STRICT] 1. ดึง Session มาเช็คก่อน
+        // ... (Logic ตรวจสอบสิทธิ์ เหมือนเดิม) ...
         const session = await prisma.examSession.findUnique({
           where: { id: sessionId },
         })
-
         if (!session) {
           set.status = 404
           return "Session not found"
         }
-
-        // [STRICT] 2. เช็คเจ้าของ
         if (session.studentId !== user.userId) {
           set.status = 403
-          return "Forbidden: Not your session"
+          return "Forbidden"
         }
-
-        // [STRICT] 3. เช็คสถานะ (ต้อง ONGOING เท่านั้น)
         if (session.status !== "ONGOING") {
           set.status = 403
-          return "Exam is closed/locked/submitted"
+          return "Exam is closed"
         }
 
-        // [STRICT] 4. เช็คเวลา (ต้องไม่หมดอายุ)
-        // ยอมให้ Delay ได้ 20 วินาที เผื่อ Latency
         const gracePeriod = 20 * 1000
         if (
           new Date().getTime() >
@@ -260,23 +253,35 @@ export const takingController = new Elysia({ prefix: "/take" })
           return "Time is up"
         }
 
-        // ผ่านทุกด่าน -> บันทึกได้
-        const answer = await prisma.studentAnswer.upsert({
-          where: {
-            sessionId_questionId: { sessionId, questionId },
-          },
-          update: { selectedChoiceId, updatedAt: new Date() },
-          create: { sessionId, questionId, selectedChoiceId },
-        })
-
-        return { success: true, savedAt: answer.updatedAt }
+        // [FIX] เพิ่มการดักจับ Race Condition
+        try {
+          const answer = await prisma.studentAnswer.upsert({
+            where: {
+              sessionId_questionId: { sessionId, questionId },
+            },
+            update: { selectedChoiceId, updatedAt: new Date() },
+            create: { sessionId, questionId, selectedChoiceId },
+          })
+          return { success: true, savedAt: answer.updatedAt }
+        } catch (upsertError: any) {
+          // ถ้า Error P2002 แปลว่ามีคนแย่ง Create ตัดหน้าไปแล้ว -> ให้เรา Update ทับไปเลย
+          if (upsertError.code === "P2002") {
+            const answer = await prisma.studentAnswer.update({
+              where: { sessionId_questionId: { sessionId, questionId } },
+              data: { selectedChoiceId, updatedAt: new Date() },
+            })
+            return { success: true, savedAt: answer.updatedAt }
+          }
+          throw upsertError // ถ้าเป็น error อื่นให้โยนออกไป
+        }
       } catch (e: any) {
-        console.error(e)
+        console.error("Save Error:", e)
         set.status = 500
         return "Save failed"
       }
     },
     {
+      // ... schema เดิม
       body: t.Object({
         sessionId: t.Number(),
         questionId: t.Number(),
